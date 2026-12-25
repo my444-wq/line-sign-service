@@ -7,7 +7,7 @@ from io import BytesIO
 
 import pytz
 from flask import Flask, Response, jsonify, request, send_from_directory
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 app = Flask(__name__)
 
@@ -17,11 +17,9 @@ os.makedirs(OUTPUT_DIR, exist_ok=True)
 
 SIG_PATH = os.path.join(BASE_DIR, "Asset 1.png")
 FONT_PATH = os.path.join(BASE_DIR, "fonts", "Kanit-Medium.ttf")
-API_KEY = os.environ.get("SIGN_API_KEY", "")
 
-# แคชสำรองในหน่วยความจำ (ป้องกันกรณี ephemeral disk บน Render ไฟล์หาย/0 ไบต์)
-MEMORY_CACHE: dict[str, bytes] = {}
-MAX_CACHE_ITEMS = 100
+MEMORY_CACHE = {}
+MAX_CACHE_ITEMS = 150
 
 # ตำแหน่งลายเซ็น (โซน Issue By / ผู้เสนอ)
 SIG_X_RATIO = 0.195
@@ -34,6 +32,10 @@ DATE_Y_RATIO = 0.935
 FONT_SIZE_RATIO = 0.013
 
 
+def get_api_key() -> str:
+    return (os.environ.get("SIGN_API_KEY") or "").strip()
+
+
 def get_public_base_url() -> str:
     env_url = (os.environ.get("PUBLIC_BASE_URL") or "").strip()
     if env_url:
@@ -44,7 +46,7 @@ def get_public_base_url() -> str:
     return request.host_url.rstrip("/")
 
 
-def load_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+def load_font(size: int):
     try:
         return ImageFont.truetype(FONT_PATH, size=size)
     except Exception:
@@ -77,24 +79,64 @@ def write_bytes_atomic(out_path: str, data: bytes) -> None:
         raise
 
 
-def render_signed_image(image_bytes: bytes, date_text: str | None = None) -> tuple[str, int]:
-    base_img = Image.open(BytesIO(image_bytes)).convert("RGBA")
+def extract_image_bytes() -> bytes:
+    if "image" in request.files:
+        data = request.files["image"].read()
+        if data:
+            return data
+
+    if request.is_json:
+        payload = request.get_json(silent=True) or {}
+        b64 = payload.get("image_base64") or ""
+        if b64:
+            if "," in b64:
+                b64 = b64.split(",", 1)[1]
+            return base64.b64decode(b64)
+
+    if request.form.get("image_base64"):
+        b64 = request.form.get("image_base64", "")
+        if "," in b64:
+            b64 = b64.split(",", 1)[1]
+        return base64.b64decode(b64)
+
+    content_type = (request.content_type or "").lower()
+    if request.data and "multipart/form-data" not in content_type:
+        return request.data
+
+    return b""
+
+
+def extract_date_text() -> str:
+    date_text = ""
+    if request.form:
+        date_text = (request.form.get("date_text") or "").strip()
+    if not date_text and request.is_json:
+        payload = request.get_json(silent=True) or {}
+        date_text = str(payload.get("date_text") or "").strip()
+
+    if date_text:
+        return date_text
+
+    tz = pytz.timezone("Asia/Bangkok")
+    now = datetime.now(tz)
+    return f"{now.day:02d}/{now.month:02d}/{now.year + 543}"
+
+
+def render_signed_image(image_bytes: bytes, date_text: str):
+    opened = Image.open(BytesIO(image_bytes))
+    opened = ImageOps.exif_transpose(opened)
+    base_img = opened.convert("RGBA")
     w, h = base_img.size
 
     if os.path.exists(SIG_PATH):
         sig_img = Image.open(SIG_PATH).convert("RGBA")
-        target_w = max(40, int(w * SIG_W_RATIO))
+        target_w = max(60, int(w * SIG_W_RATIO))
         target_h = max(1, int(sig_img.height * (target_w / sig_img.width)))
         sig_resized = sig_img.resize((target_w, target_h), Image.Resampling.LANCZOS)
 
         sig_x = int(w * SIG_X_RATIO)
         sig_y = int(h * SIG_Y_RATIO)
         base_img.alpha_composite(sig_resized, (sig_x, sig_y))
-
-    if not date_text:
-        tz = pytz.timezone("Asia/Bangkok")
-        now = datetime.now(tz)
-        date_text = f"{now.day:02d}/{now.month:02d}/{now.year + 543}"
 
     draw = ImageDraw.Draw(base_img)
     font_size = max(14, int(w * FONT_SIZE_RATIO))
@@ -116,7 +158,7 @@ def render_signed_image(image_bytes: bytes, date_text: str | None = None) -> tup
 
     buf = BytesIO()
     rgb_img = base_img.convert("RGB")
-    rgb_img.save(buf, format="JPEG", quality=95, subsampling=0, optimize=True)
+    rgb_img.save(buf, format="JPEG", quality=92, subsampling=0, optimize=True)
     out_bytes = buf.getvalue()
 
     if not out_bytes:
@@ -127,34 +169,37 @@ def render_signed_image(image_bytes: bytes, date_text: str | None = None) -> tup
     write_bytes_atomic(out_path, out_bytes)
     cache_image_bytes(filename, out_bytes)
 
-    actual_size = os.path.getsize(out_path)
-    if actual_size <= 0:
-        raise RuntimeError("Saved JPEG is 0 bytes")
+    return filename, len(out_bytes)
 
-    return filename, actual_size
+
+@app.get("/")
+def root():
+    return jsonify({"status": "ok", "service": "line-sign-service"})
 
 
 @app.get("/health")
 def health():
-    return jsonify({"status": "ok"})
+    return jsonify({
+        "status": "ok",
+        "sig_exists": os.path.exists(SIG_PATH),
+        "font_exists": os.path.exists(FONT_PATH),
+    })
 
 
 @app.post("/sign")
 def sign():
-    if API_KEY:
-        provided = request.headers.get("X-API-Key", "")
-        if provided != API_KEY:
+    expected_key = get_api_key()
+    if expected_key:
+        provided = (request.headers.get("X-API-Key") or "").strip()
+        if provided != expected_key:
             return jsonify({"error": "unauthorized"}), 401
 
-    date_text = request.form.get("date_text") or (request.json.get("date_text") if request.is_json else None)
+    date_text = extract_date_text()
 
-    image_bytes = None
-    if "image" in request.files:
-        image_bytes = request.files["image"].read()
-    elif request.is_json and request.json.get("image_base64"):
-        image_bytes = base64.b64decode(request.json["image_base64"])
-    elif request.data:
-        image_bytes = request.data
+    try:
+        image_bytes = extract_image_bytes()
+    except Exception as exc:
+        return jsonify({"error": "invalid_image_payload", "detail": str(exc)}), 400
 
     if not image_bytes:
         return jsonify({"error": "missing image"}), 400
@@ -189,7 +234,9 @@ def get_file(filename):
 
     cached = MEMORY_CACHE.get(safe_name)
     if cached:
-        return Response(cached, status=200, mimetype="image/jpeg")
+        resp = Response(cached, status=200, mimetype="image/jpeg")
+        resp.headers["X-Content-Type-Options"] = "nosniff"
+        return resp
 
     return jsonify({"error": "file not found"}), 404
 
