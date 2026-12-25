@@ -1,10 +1,12 @@
+import base64
 import os
+import tempfile
 import uuid
 from datetime import datetime
 from io import BytesIO
 
 import pytz
-from flask import Flask, jsonify, request, send_from_directory
+from flask import Flask, Response, jsonify, request, send_from_directory
 from PIL import Image, ImageDraw, ImageFont
 
 app = Flask(__name__)
@@ -17,10 +19,14 @@ SIG_PATH = os.path.join(BASE_DIR, "Asset 1.png")
 FONT_PATH = os.path.join(BASE_DIR, "fonts", "Kanit-Medium.ttf")
 API_KEY = os.environ.get("SIGN_API_KEY", "")
 
+# แคชสำรองในหน่วยความจำ (ป้องกันกรณี ephemeral disk บน Render ไฟล์หาย/0 ไบต์)
+MEMORY_CACHE: dict[str, bytes] = {}
+MAX_CACHE_ITEMS = 100
+
 # ตำแหน่งลายเซ็น (โซน Issue By / ผู้เสนอ)
 SIG_X_RATIO = 0.195
 SIG_Y_RATIO = 0.868
-SIG_W_RATIO = 0.095  # ลดขนาดลงเล็กน้อยให้เส้นดูคมและไม่บวม
+SIG_W_RATIO = 0.095
 
 # ตำแหน่งวันที่ (กึ่งกลางระหว่างลายเซ็น 2 ฝั่ง ด้านล่าง)
 DATE_X_RATIO = 0.495
@@ -45,11 +51,36 @@ def load_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
         return ImageFont.load_default()
 
 
-def render_signed_image(image_bytes: bytes, date_text: str | None = None) -> str:
+def cache_image_bytes(filename: str, data: bytes) -> None:
+    if not data:
+        return
+    if len(MEMORY_CACHE) >= MAX_CACHE_ITEMS:
+        oldest_key = next(iter(MEMORY_CACHE))
+        MEMORY_CACHE.pop(oldest_key, None)
+    MEMORY_CACHE[filename] = data
+
+
+def write_bytes_atomic(out_path: str, data: bytes) -> None:
+    fd, tmp_path = tempfile.mkstemp(dir=OUTPUT_DIR, prefix=".tmp_")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, out_path)
+    except Exception:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        raise
+
+
+def render_signed_image(image_bytes: bytes, date_text: str | None = None) -> tuple[str, int]:
     base_img = Image.open(BytesIO(image_bytes)).convert("RGBA")
     w, h = base_img.size
 
-    # 1. วางลายเซ็นแบบย่อครั้งเดียวด้วย LANCZOS เพื่อลดรอยแตก
     if os.path.exists(SIG_PATH):
         sig_img = Image.open(SIG_PATH).convert("RGBA")
         target_w = max(40, int(w * SIG_W_RATIO))
@@ -60,7 +91,6 @@ def render_signed_image(image_bytes: bytes, date_text: str | None = None) -> str
         sig_y = int(h * SIG_Y_RATIO)
         base_img.alpha_composite(sig_resized, (sig_x, sig_y))
 
-    # 2. วางวันที่กึ่งกลางระหว่าง 2 ฝั่ง พร้อมขอบจางๆ กันกลืนกับพื้นหลัง
     if not date_text:
         tz = pytz.timezone("Asia/Bangkok")
         now = datetime.now(tz)
@@ -73,7 +103,6 @@ def render_signed_image(image_bytes: bytes, date_text: str | None = None) -> str
     date_x = int(w * DATE_X_RATIO)
     date_y = int(h * DATE_Y_RATIO)
 
-    # วาดเงา/ขอบบางๆ สีขาวรอบตัวอักษรช่วยให้คมขึ้นบนจุดที่สีเข้ม
     stroke_w = max(1, int(font_size * 0.08))
     draw.text(
         (date_x, date_y),
@@ -85,13 +114,24 @@ def render_signed_image(image_bytes: bytes, date_text: str | None = None) -> str
         stroke_fill=(255, 255, 255, 230),
     )
 
+    buf = BytesIO()
+    rgb_img = base_img.convert("RGB")
+    rgb_img.save(buf, format="JPEG", quality=95, subsampling=0, optimize=True)
+    out_bytes = buf.getvalue()
+
+    if not out_bytes:
+        raise RuntimeError("Rendered JPEG is empty")
+
     filename = f"{uuid.uuid4().hex}.jpg"
     out_path = os.path.join(OUTPUT_DIR, filename)
+    write_bytes_atomic(out_path, out_bytes)
+    cache_image_bytes(filename, out_bytes)
 
-    # บันทึก JPEG คุณภาพสูง (4:4:4) ลดอาการขอบฟุ้ง
-    rgb_img = base_img.convert("RGB")
-    rgb_img.save(out_path, format="JPEG", quality=95, subsampling=0, optimize=True)
-    return filename
+    actual_size = os.path.getsize(out_path)
+    if actual_size <= 0:
+        raise RuntimeError("Saved JPEG is 0 bytes")
+
+    return filename, actual_size
 
 
 @app.get("/health")
@@ -112,7 +152,6 @@ def sign():
     if "image" in request.files:
         image_bytes = request.files["image"].read()
     elif request.is_json and request.json.get("image_base64"):
-        import base64
         image_bytes = base64.b64decode(request.json["image_base64"])
     elif request.data:
         image_bytes = request.data
@@ -120,13 +159,19 @@ def sign():
     if not image_bytes:
         return jsonify({"error": "missing image"}), 400
 
-    filename = render_signed_image(image_bytes, date_text=date_text)
+    try:
+        filename, size_bytes = render_signed_image(image_bytes, date_text=date_text)
+    except Exception as exc:
+        app.logger.exception("render_signed_image failed: %s", exc)
+        return jsonify({"error": "render_failed", "detail": str(exc)}), 500
+
     base_url = get_public_base_url()
     file_url = f"{base_url}/files/{filename}"
 
     return jsonify({
         "status": "ok",
         "filename": filename,
+        "size_bytes": size_bytes,
         "url": file_url,
         "signed_url": file_url,
     })
@@ -134,7 +179,19 @@ def sign():
 
 @app.get("/files/<filename>")
 def get_file(filename):
-    return send_from_directory(OUTPUT_DIR, filename)
+    safe_name = os.path.basename(filename)
+    out_path = os.path.join(OUTPUT_DIR, safe_name)
+
+    if os.path.exists(out_path) and os.path.getsize(out_path) > 0:
+        resp = send_from_directory(OUTPUT_DIR, safe_name, mimetype="image/jpeg")
+        resp.headers["X-Content-Type-Options"] = "nosniff"
+        return resp
+
+    cached = MEMORY_CACHE.get(safe_name)
+    if cached:
+        return Response(cached, status=200, mimetype="image/jpeg")
+
+    return jsonify({"error": "file not found"}), 404
 
 
 if __name__ == "__main__":
