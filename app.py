@@ -17,11 +17,11 @@ SIG_PATH = os.path.join(BASE_DIR, "Asset 1.png")
 FONT_PATH = os.path.join(BASE_DIR, "fonts", "Kanit-Medium.ttf")
 API_KEY = os.environ.get("SIGN_API_KEY", "")
 
-SIG_X_RATIO = 0.200
+SIG_X_RATIO = 0.215
 SIG_Y_RATIO = 0.905
-SIG_W_RATIO = 0.140
+SIG_W_RATIO = 0.095   
 
-DATE_X_RATIO = 0.145
+DATE_X_RATIO = 0.500  
 DATE_Y_RATIO = 0.935
 FONT_SIZE_RATIO = 0.014
 
