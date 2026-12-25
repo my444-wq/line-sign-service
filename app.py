@@ -17,14 +17,13 @@ SIG_PATH = os.path.join(BASE_DIR, "Asset 1.png")
 FONT_PATH = os.path.join(BASE_DIR, "fonts", "Kanit-Medium.ttf")
 API_KEY = os.environ.get("SIGN_API_KEY", "")
 
-SIG_X_RATIO = 0.215
-SIG_Y_RATIO = 0.858
-SIG_W_RATIO = 0.120
+SIG_X_RATIO = 0.200
+SIG_Y_RATIO = 0.905
+SIG_W_RATIO = 0.140
 
 DATE_X_RATIO = 0.145
-DATE_Y_RATIO = 0.892
+DATE_Y_RATIO = 0.935
 FONT_SIZE_RATIO = 0.014
-
 
 def render_signed_image(image_bytes: bytes) -> str:
     base_img = Image.open(BytesIO(image_bytes)).convert("RGBA")
